@@ -1,7 +1,13 @@
 from email.message import EmailMessage
+from email.utils import parseaddr
+import os
 import smtplib
 import ssl
+
+import requests
 from flask import current_app
+
+BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
 
 
 class EmailConfigurationError(RuntimeError):
@@ -12,21 +18,100 @@ class EmailDeliveryError(RuntimeError):
     pass
 
 
-def is_smtp_configured() -> bool:
+def _brevo_api_key() -> str:
+    return (os.environ.get("BREVO_API_KEY") or "").strip()
+
+
+def _is_brevo_configured() -> bool:
+    return bool(_brevo_api_key())
+
+
+def _is_smtp_only_configured() -> bool:
     cfg = current_app.config
     return bool(cfg.get("MAIL_SERVER") and cfg.get("MAIL_USERNAME") and cfg.get("MAIL_PASSWORD"))
 
 
+def is_smtp_configured() -> bool:
+    """True if any email method (Brevo API or SMTP) is configured.
+
+    The name is kept so existing imports elsewhere in the project keep working.
+    """
+    return _is_brevo_configured() or _is_smtp_only_configured()
+
+
+def _send_via_brevo(to_email: str, full_name: str, subject: str, text_body: str, html_body: str) -> None:
+    cfg = current_app.config
+    raw_sender = cfg.get("MAIL_DEFAULT_SENDER") or cfg.get("MAIL_USERNAME") or ""
+    sender_name, sender_email = parseaddr(raw_sender)
+    if not sender_email:
+        raise EmailConfigurationError(
+            "MAIL_DEFAULT_SENDER must be set to the sender address verified in Brevo."
+        )
+
+    payload = {
+        "sender": {"name": sender_name or "HarmonyHub", "email": sender_email},
+        "to": [{"email": to_email, "name": full_name}],
+        "subject": subject,
+        "htmlContent": html_body,
+        "textContent": text_body,
+    }
+    headers = {
+        "api-key": _brevo_api_key(),
+        "accept": "application/json",
+        "content-type": "application/json",
+    }
+
+    response = requests.post(BREVO_API_URL, json=payload, headers=headers, timeout=15)
+    if response.status_code >= 400:
+        current_app.logger.error(
+            "Brevo API error: status=%s body=%s", response.status_code, response.text[:300]
+        )
+        response.raise_for_status()
+
+
+def _send_via_smtp(to_email: str, subject: str, text_body: str, html_body: str) -> None:
+    cfg = current_app.config
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = cfg.get("MAIL_DEFAULT_SENDER") or cfg.get("MAIL_USERNAME")
+    msg["To"] = to_email
+    msg.set_content(text_body)
+    msg.add_alternative(html_body, subtype="html")
+
+    host = cfg["MAIL_SERVER"]
+    port = int(cfg["MAIL_PORT"])
+    use_ssl = bool(cfg.get("MAIL_USE_SSL"))
+    use_tls = bool(cfg.get("MAIL_USE_TLS"))
+
+    context = ssl.create_default_context()
+    if use_ssl:
+        with smtplib.SMTP_SSL(host, port, timeout=15, context=context) as server:
+            server.login(cfg["MAIL_USERNAME"], cfg["MAIL_PASSWORD"])
+            server.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=15) as server:
+            server.ehlo()
+            if use_tls:
+                server.starttls(context=context)
+                server.ehlo()
+            server.login(cfg["MAIL_USERNAME"], cfg["MAIL_PASSWORD"])
+            server.send_message(msg)
+
+
 def send_otp_email(to_email: str, full_name: str, otp: str, purpose: str) -> None:
-    """Send a 6-digit verification OTP via configured SMTP server.
+    """Send a 6-digit verification OTP.
+
+    Uses the Brevo HTTPS API when BREVO_API_KEY is set (needed on Render's free
+    tier, which blocks SMTP). Otherwise falls back to the configured SMTP server.
 
     Never logs or persists the plaintext OTP value.
     """
     cfg = current_app.config
     if not is_smtp_configured():
         raise EmailConfigurationError(
-            "Email service is not configured. Set MAIL_SERVER, MAIL_PORT, MAIL_USERNAME, "
-            "MAIL_PASSWORD, and MAIL_DEFAULT_SENDER in backend/.env."
+            "Email service is not configured. Set BREVO_API_KEY and MAIL_DEFAULT_SENDER, "
+            "or MAIL_SERVER, MAIL_PORT, MAIL_USERNAME and MAIL_PASSWORD."
         )
 
     purpose_titles = {
@@ -73,32 +158,15 @@ def send_otp_email(to_email: str, full_name: str, otp: str, purpose: str) -> Non
     </div>
     """
 
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = cfg.get("MAIL_DEFAULT_SENDER") or cfg.get("MAIL_USERNAME")
-    msg["To"] = to_email
-    msg.set_content(text_body)
-    msg.add_alternative(html_body, subtype="html")
-
-    host = cfg["MAIL_SERVER"]
-    port = int(cfg["MAIL_PORT"])
-    use_ssl = bool(cfg.get("MAIL_USE_SSL"))
-    use_tls = bool(cfg.get("MAIL_USE_TLS"))
-
     try:
-        context = ssl.create_default_context()
-        if use_ssl:
-            with smtplib.SMTP_SSL(host, port, timeout=15, context=context) as server:
-                server.login(cfg["MAIL_USERNAME"], cfg["MAIL_PASSWORD"])
-                server.send_message(msg)
+        if _is_brevo_configured():
+            _send_via_brevo(to_email, full_name, subject, text_body, html_body)
         else:
-            with smtplib.SMTP(host, port, timeout=15) as server:
-                server.ehlo()
-                if use_tls:
-                    server.starttls(context=context)
-                    server.ehlo()
-                server.login(cfg["MAIL_USERNAME"], cfg["MAIL_PASSWORD"])
-                server.send_message(msg)
+            _send_via_smtp(to_email, subject, text_body, html_body)
+    except EmailConfigurationError:
+        raise
     except Exception as exc:
-        current_app.logger.error("SMTP delivery failed for purpose=%s: %s", purpose, type(exc).__name__)
-        raise EmailDeliveryError("Failed to deliver verification email via SMTP.") from exc
+        current_app.logger.error(
+            "Email delivery failed for purpose=%s: %s", purpose, type(exc).__name__
+        )
+        raise EmailDeliveryError("Failed to deliver verification email.") from exc
