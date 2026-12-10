@@ -18,6 +18,8 @@ def create_app(config_name: str | None = None) -> Flask:
     app.config.from_object(cfg_class)
 
     db.init_app(app)
+    with app.app_context():
+        db.create_all()
     migrate.init_app(app, db)
     jwt.init_app(app)
     cors.init_app(
